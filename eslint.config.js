@@ -1,6 +1,9 @@
 const { defineConfig } = require("eslint/config");
-const raycastConfig = require("@raycast/eslint-config");
+const js = require("@eslint/js");
 
 module.exports = defineConfig([
-  ...raycastConfig,
+  js.configs.recommended,
+  {
+    ignores: ["dist/**"],
+  },
 ]);

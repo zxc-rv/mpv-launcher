@@ -11,14 +11,13 @@ import {
   confirmAlert,
   Alert,
   environment,
-} from "@raycast/api";
-import { useEffect, useState, useMemo, useCallback } from "react";
-import { readdir, rm, mkdir } from "fs/promises";
+} from "@vicinae/api";
+import { useEffect, useState, useMemo, useCallback, ReactNode } from "react";
+import { readdir, rm, mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { spawn } from "child_process";
 import { existsSync } from "fs";
 import { createHash } from "crypto";
-import { writeFile } from "fs/promises";
 
 interface Settings {
   animeDirectory: string;
@@ -34,6 +33,7 @@ interface TitleFolder {
   path: string;
   type: "anime" | "series" | "film";
   seriesCount: number;
+  firstFile: string | null;
 }
 
 interface ThumbnailsCacheEntry {
@@ -49,6 +49,85 @@ const thumbnailCachePath = join(environment.supportPath, "thumbnails");
 const ffmpegPath = join(environment.supportPath, "bin", "ffmpeg.exe");
 let activeGenerations = 0;
 
+const typeDisplayNames: Record<TitleFolder["type"], string> = {
+  anime: "Аниме",
+  series: "Сериалы",
+  film: "Фильмы",
+};
+
+const typeIcons: Record<TitleFolder["type"], string> = {
+  anime: "🎌",
+  series: "📺",
+  film: "🎬",
+};
+
+function formatSeriesCount(count: number): string {
+  const forms: Record<string, string> = {
+    one: "серия",
+    few: "серии",
+    many: "серий",
+    other: "серий",
+  };
+  return `${count} ${forms[pluralRules.select(count)]}`;
+}
+
+function launchMpv(videoFile: string, args: string[]) {
+  spawn("mpv", [videoFile, ...args], { detached: true, stdio: "ignore" }).unref();
+}
+
+async function saveThumbnailsCache(data: Record<string, ThumbnailsCacheEntry>) {
+  await LocalStorage.setItem(
+    THUMBNAILS_CACHE_KEY,
+    JSON.stringify({ thumbnails: data, lastUpdated: Date.now() }),
+  );
+}
+
+async function getTitleInfo(path: string) {
+  try {
+    const files = await readdir(path);
+    const re = /\.(mp4|mkv|avi|webm|mov|m4v|flv)$/i;
+    let first: string | null = null;
+    let count = 0;
+    for (const f of files) {
+      if (!re.test(f)) continue;
+      count++;
+      if (!first || f.localeCompare(first, undefined, { numeric: true }) < 0) first = f;
+    }
+    return { file: first ? join(path, first) : null, count };
+  } catch {
+    return { file: null, count: 0 };
+  }
+}
+
+function GridItem({
+  title,
+  thumbnail,
+  onCheckThumbnail,
+  actions,
+}: {
+  title: TitleFolder;
+  thumbnail: ThumbnailsCacheEntry | undefined;
+  onCheckThumbnail: (title: TitleFolder) => void;
+  actions: ReactNode;
+}) {
+  useEffect(() => {
+    onCheckThumbnail(title);
+  }, [title.path]);
+
+  const content = thumbnail?.thumbnailPath
+    ? `file://${thumbnail.thumbnailPath}`
+    : typeIcons[title.type];
+
+  return (
+    <Grid.Item
+      title={title.name}
+      subtitle={title.type !== "film" ? formatSeriesCount(title.seriesCount) : undefined}
+      content={content}
+      actions={actions}
+    />
+  );
+}
+
 export default function Command() {
   const {
     animeDirectory,
@@ -61,21 +140,14 @@ export default function Command() {
 
   const [titles, setTitles] = useState<TitleFolder[]>([]);
   const [lastPlayed, setLastPlayed] = useState<TitleFolder[]>([]);
-  const [thumbnails, setThumbnails] = useState<
-    Record<string, ThumbnailsCacheEntry>
-  >({});
+  const [thumbnails, setThumbnails] = useState<Record<string, ThumbnailsCacheEntry>>({});
   const [searchText, setSearchText] = useState("");
   const [isLoading, setIsLoading] = useState(true);
-  const filteredtitles = useMemo(() => {
-    let filtered = titles;
 
-    if (searchText) {
-      const searchLower = searchText.toLowerCase();
-      filtered = titles.filter((title) =>
-        title.name.toLowerCase().includes(searchLower),
-      );
-    }
-
+  const filteredTitles = useMemo(() => {
+    const filtered = searchText
+      ? titles.filter((t) => t.name.toLowerCase().includes(searchText.toLowerCase()))
+      : titles;
     return filtered.reduce(
       (acc, title) => {
         if (!acc[title.type]) acc[title.type] = [];
@@ -86,10 +158,10 @@ export default function Command() {
     );
   }, [titles, searchText]);
 
-  const titlePaths = new Set(titles.map((f) => f.path));
-  const sortedLastPlayed = lastPlayed.filter((item) =>
-    titlePaths.has(item.path),
-  );
+  const sortedLastPlayed = useMemo(() => {
+    const titlePaths = new Set(titles.map((t) => t.path));
+    return lastPlayed.filter((item) => titlePaths.has(item.path));
+  }, [titles, lastPlayed]);
 
   useEffect(() => {
     (async () => {
@@ -101,53 +173,24 @@ export default function Command() {
       ]);
 
       if (lastPlayedJson) setLastPlayed(JSON.parse(lastPlayedJson));
+
       if (thumbnailsJson) {
         const cache = JSON.parse(thumbnailsJson);
         const validThumbnails: Record<string, ThumbnailsCacheEntry> = {};
-
         for (const [path, entry] of Object.entries(cache.thumbnails)) {
-          if (typeof entry === "string") {
-            if (existsSync(entry)) {
-              validThumbnails[path] = { thumbnailPath: entry, fileHash: "" };
-            }
-          } else {
-            const e = entry as ThumbnailsCacheEntry;
-            if (existsSync(e.thumbnailPath)) {
-              validThumbnails[path] = e;
-            }
-          }
+          const normalized =
+            typeof entry === "string"
+              ? { thumbnailPath: entry as string, fileHash: "" }
+              : (entry as ThumbnailsCacheEntry);
+          if (existsSync(normalized.thumbnailPath)) validThumbnails[path] = normalized;
         }
-
         setThumbnails(validThumbnails);
       }
 
-      const titles = await loadTitles();
-      setTitles(titles);
+      setTitles(await loadTitles());
       setIsLoading(false);
     })();
   }, []);
-
-  async function saveThumbnailsCache(
-    thumbnailsData: Record<string, ThumbnailsCacheEntry>,
-  ) {
-    await LocalStorage.setItem(
-      THUMBNAILS_CACHE_KEY,
-      JSON.stringify({ thumbnails: thumbnailsData, lastUpdated: Date.now() }),
-    );
-  }
-
-  async function saveLastPlayed(title: TitleFolder) {
-    const updatedLastPlayed = [
-      title,
-      ...lastPlayed.filter((item) => item.path !== title.path),
-    ].slice(0, 5);
-
-    await LocalStorage.setItem(
-      LAST_PLAYED_KEY,
-      JSON.stringify(updatedLastPlayed),
-    );
-    setLastPlayed(updatedLastPlayed);
-  }
 
   async function loadTitles(): Promise<TitleFolder[]> {
     const directories = [
@@ -159,18 +202,14 @@ export default function Command() {
       directories.map(async ({ path, type }) => {
         try {
           const items = await readdir(path, { withFileTypes: true });
-          const dirs = items.filter((item) => item.isDirectory());
           return await Promise.all(
-            dirs.map(async (dir) => {
-              const titlePath = join(path, dir.name);
-              const titleInfo = await getTitleInfo(titlePath);
-              return {
-                name: dir.name,
-                path: titlePath,
-                type,
-                seriesCount: titleInfo.count,
-              };
-            }),
+            items
+              .filter((item) => item.isDirectory())
+              .map(async (dir) => {
+                const titlePath = join(path, dir.name);
+                const { file, count } = await getTitleInfo(titlePath);
+                return { name: dir.name, path: titlePath, type, seriesCount: count, firstFile: file };
+              }),
           );
         } catch {
           showToast({
@@ -182,34 +221,30 @@ export default function Command() {
         }
       }),
     );
-    return results
-      .flat()
-      .sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
+    return results.flat().sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
+  }
+
+  async function saveLastPlayed(title: TitleFolder) {
+    const updated = [title, ...lastPlayed.filter((item) => item.path !== title.path)].slice(0, 5);
+    await LocalStorage.setItem(LAST_PLAYED_KEY, JSON.stringify(updated));
+    setLastPlayed(updated);
   }
 
   const checkThumbnail = useCallback(
-    async (path: string) => {
-      const titleInfo = await getTitleInfo(path);
-      if (!titleInfo.file) {
+    async (title: TitleFolder) => {
+      const { firstFile, path } = title;
+      if (!firstFile) {
         if (thumbnails[path]) {
-          setThumbnails((prev) => {
-            const updated = { ...prev };
-            delete updated[path];
-            saveThumbnailsCache(updated);
-            return updated;
-          });
+          const updated = { ...thumbnails };
+          delete updated[path];
+          setThumbnails(updated);
+          saveThumbnailsCache(updated);
         }
         return;
       }
-      const fileHash = createHash("md5").update(titleInfo.file).digest("hex");
+      const fileHash = createHash("md5").update(firstFile).digest("hex");
       const cached = thumbnails[path];
-      if (
-        cached &&
-        cached.fileHash === fileHash &&
-        existsSync(cached.thumbnailPath)
-      ) {
-        return;
-      }
+      if (cached?.fileHash === fileHash && existsSync(cached.thumbnailPath)) return;
       if (processingThumbnails.has(path) || activeGenerations >= 3) return;
 
       if (cached?.thumbnailPath && existsSync(cached.thumbnailPath)) {
@@ -218,37 +253,12 @@ export default function Command() {
       processingThumbnails.add(path);
       activeGenerations++;
 
-      const hash = createHash("md5").update(titleInfo.file).digest("hex");
-      const thumbnailPath = join(thumbnailCachePath, `${hash}.jpg`);
-      if (existsSync(thumbnailPath)) {
-        setThumbnails((prev) => {
-          if (
-            prev[path]?.thumbnailPath === thumbnailPath &&
-            prev[path]?.fileHash === fileHash
-          ) {
-            return prev;
-          }
-          const updated = { ...prev, [path]: { thumbnailPath, fileHash } };
-          saveThumbnailsCache(updated);
-          return updated;
-        });
-        processingThumbnails.delete(path);
-        activeGenerations--;
-        return;
-      }
+      const thumbnailPath = join(thumbnailCachePath, `${fileHash}.jpg`);
       try {
-        await generateThumbnail(titleInfo.file, thumbnailPath);
-        setThumbnails((prev) => {
-          if (
-            prev[path]?.thumbnailPath === thumbnailPath &&
-            prev[path]?.fileHash === fileHash
-          ) {
-            return prev;
-          }
-          const updated = { ...prev, [path]: { thumbnailPath, fileHash } };
-          saveThumbnailsCache(updated);
-          return updated;
-        });
+        if (!existsSync(thumbnailPath)) await generateThumbnail(firstFile, thumbnailPath);
+        const updated = { ...thumbnails, [path]: { thumbnailPath, fileHash } };
+        setThumbnails(updated);
+        saveThumbnailsCache(updated);
       } catch (error) {
         console.error(`Thumbnail generation failed for ${path}:`, error);
       } finally {
@@ -261,18 +271,10 @@ export default function Command() {
 
   async function play(title: TitleFolder) {
     try {
-      const titleInfo = await getTitleInfo(title.path);
-      if (!titleInfo.file) throw new Error("No video found");
-      const argsMap = {
-        anime: animeArguments,
-        series: seriesArguments,
-        film: filmsArguments,
-      };
-      const argsString = argsMap[title.type] || "";
-      const args = argsString.split(" ").filter(Boolean);
-
-      //console.log(`[PLAY] Launching mpv with: ${titleInfo.file}`);
-      spawn("mpv", [titleInfo.file, ...args], { stdio: "ignore" }).unref();
+      if (!title.firstFile) throw new Error("No video found");
+      const argsMap = { anime: animeArguments, series: seriesArguments, film: filmsArguments };
+      const args = (argsMap[title.type] || "").split(" ").filter(Boolean);
+      launchMpv(title.firstFile, args);
       closeMainWindow();
       saveLastPlayed(title);
     } catch (error) {
@@ -284,67 +286,40 @@ export default function Command() {
     }
   }
 
-  function formatSeriesCount(count: number): string {
-    const forms: Record<string, string> = {
-      one: "серия",
-      few: "серии",
-      many: "серий",
-      other: "серий",
-    };
-    return `${count} ${forms[pluralRules.select(count)]}`;
-  }
-
   async function deleteTitleFolder(title: TitleFolder) {
     if (
-      await confirmAlert({
+      !(await confirmAlert({
         title: `Delete "${title.name}"?`,
         message: "This action is permanent and cannot be undone.",
         icon: Icon.Trash,
-        primaryAction: {
-          title: "Delete",
-          style: Alert.ActionStyle.Destructive,
-        },
-      })
-    ) {
-      try {
-        await rm(title.path, { recursive: true, force: true });
-        showToast({
-          style: Toast.Style.Success,
-          title: "Folder Deleted",
-          message: `Removed "${title.name}"`,
-        });
+        primaryAction: { title: "Delete", style: Alert.ActionStyle.Destructive },
+      }))
+    )
+      return;
 
-        const updatedTitles = titles.filter((f) => f.path !== title.path);
-        const updatedLastPlayed = lastPlayed.filter(
-          (item) => item.path !== title.path,
-        );
+    try {
+      await rm(title.path, { recursive: true, force: true });
+      showToast({ style: Toast.Style.Success, title: "Folder Deleted", message: `Removed "${title.name}"` });
 
-        setTitles(updatedTitles);
-        setLastPlayed(updatedLastPlayed);
+      const updatedLastPlayed = lastPlayed.filter((item) => item.path !== title.path);
+      setTitles((prev) => prev.filter((t) => t.path !== title.path));
+      setLastPlayed(updatedLastPlayed);
+      await LocalStorage.setItem(LAST_PLAYED_KEY, JSON.stringify(updatedLastPlayed));
 
-        await LocalStorage.setItem(
-          LAST_PLAYED_KEY,
-          JSON.stringify(updatedLastPlayed),
-        );
-
-        const cached = thumbnails[title.path];
-        if (cached?.thumbnailPath && existsSync(cached.thumbnailPath)) {
-          await rm(cached.thumbnailPath).catch(console.error);
-        }
-
-        setThumbnails((prev) => {
-          const updated = { ...prev };
-          delete updated[title.path];
-          saveThumbnailsCache(updated);
-          return updated;
-        });
-      } catch (error) {
-        showToast({
-          style: Toast.Style.Failure,
-          title: "Deletion Failed",
-          message: error instanceof Error ? error.message : "Unknown error",
-        });
+      const cached = thumbnails[title.path];
+      if (cached?.thumbnailPath && existsSync(cached.thumbnailPath)) {
+        await rm(cached.thumbnailPath).catch(console.error);
       }
+      const updatedThumbnails = { ...thumbnails };
+      delete updatedThumbnails[title.path];
+      setThumbnails(updatedThumbnails);
+      saveThumbnailsCache(updatedThumbnails);
+    } catch (error) {
+      showToast({
+        style: Toast.Style.Failure,
+        title: "Deletion Failed",
+        message: error instanceof Error ? error.message : "Unknown error",
+      });
     }
   }
 
@@ -378,52 +353,6 @@ export default function Command() {
     [titles, lastPlayed],
   );
 
-  const typeDisplayNames = {
-    anime: "Аниме",
-    series: "Сериалы",
-    film: "Фильмы",
-  };
-
-  const getIconForType = (type: TitleFolder["type"]) => {
-    if (type === "anime") return "🎌";
-    if (type === "series") return "📺";
-    if (type === "film") return "🎬";
-    return Icon.QuestionMark;
-  };
-
-  const GridItemWithLazyThumbnail = useCallback(
-    ({
-      title,
-      isLastPlayed = false,
-    }: {
-      title: TitleFolder;
-      isLastPlayed?: boolean;
-    }) => {
-      useEffect(() => {
-        checkThumbnail(title.path);
-      }, [title.path]);
-
-      const subtitle =
-        title.type !== "film"
-          ? formatSeriesCount(title.seriesCount)
-          : undefined;
-      const content = thumbnails[title.path]?.thumbnailPath
-        ? `file://${thumbnails[title.path].thumbnailPath}`
-        : getIconForType(title.type);
-
-      return (
-        <Grid.Item
-          key={title.path}
-          title={title.name}
-          subtitle={subtitle}
-          content={content}
-          actions={titleActions(title, isLastPlayed)}
-        />
-      );
-    },
-    [thumbnails, checkThumbnail, titleActions],
-  );
-
   return (
     <Grid
       fit={Grid.Fit.Fill}
@@ -438,55 +367,39 @@ export default function Command() {
       {sortedLastPlayed.length > 0 && !searchText && (
         <Grid.Section title="Продолжить просмотр">
           {sortedLastPlayed.map((item) => {
-            const actualTitle = titles.find((f) => f.path === item.path);
-            if (!actualTitle) return null;
-
+            const actual = titles.find((t) => t.path === item.path);
+            if (!actual) return null;
             return (
-              <GridItemWithLazyThumbnail
+              <GridItem
                 key={item.path}
-                title={actualTitle}
-                isLastPlayed={true}
+                title={actual}
+                thumbnail={thumbnails[actual.path]}
+                onCheckThumbnail={checkThumbnail}
+                actions={titleActions(actual, true)}
               />
             );
           })}
         </Grid.Section>
       )}
       {(["anime", "series", "film"] as const).map((type) => {
-        const typetitles = filteredtitles[type] || [];
-        if (typetitles.length === 0) return null;
+        const typeTitles = filteredTitles[type] || [];
+        if (typeTitles.length === 0) return null;
         return (
           <Grid.Section key={type} title={typeDisplayNames[type]}>
-            {typetitles.map((title) => (
-              <GridItemWithLazyThumbnail key={title.path} title={title} />
+            {typeTitles.map((title) => (
+              <GridItem
+                key={title.path}
+                title={title}
+                thumbnail={thumbnails[title.path]}
+                onCheckThumbnail={checkThumbnail}
+                actions={titleActions(title)}
+              />
             ))}
           </Grid.Section>
         );
       })}
     </Grid>
   );
-}
-
-async function getTitleInfo(path: string) {
-  try {
-    const files = await readdir(path);
-    const re = /\.(mp4|mkv|avi|webm|mov|m4v|flv)$/i;
-    let first: string | null = null;
-    let count = 0;
-    for (const f of files) {
-      if (!re.test(f)) continue;
-      count++;
-      if (!first) first = f;
-      else if (f.localeCompare(first, undefined, { numeric: true }) < 0) {
-        first = f;
-      }
-    }
-    return {
-      file: first ? join(path, first) : null,
-      count,
-    };
-  } catch {
-    return { file: null, count: 0 };
-  }
 }
 
 async function getFFmpeg(): Promise<string> {
@@ -500,63 +413,45 @@ async function getFFmpeg(): Promise<string> {
   } catch {
     if (existsSync(ffmpegPath)) return ffmpegPath;
     await mkdir(join(environment.supportPath, "bin"), { recursive: true });
-    await showToast({
-      style: Toast.Style.Animated,
-      title: "Загрузка ffmpeg...",
-    });
-
-    const url =
-      "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64";
-    const response = await fetch(url);
+    await showToast({ style: Toast.Style.Animated, title: "Загрузка ffmpeg..." });
+    const response = await fetch(
+      "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64",
+    );
     if (!response.ok) throw new Error("Не удалось скачать");
-    const buffer = await response.arrayBuffer();
-    await writeFile(ffmpegPath, new Uint8Array(buffer));
-    await showToast({
-      style: Toast.Style.Success,
-      title: "ffmpeg загружен",
-    });
-
+    await writeFile(ffmpegPath, new Uint8Array(await response.arrayBuffer()));
+    await showToast({ style: Toast.Style.Success, title: "ffmpeg загружен" });
     return ffmpegPath;
   }
 }
 
 async function generateThumbnail(videoFile: string, thumbnailPath: string) {
-  const ffmpegBin = await getFFmpeg();
-  const args = [
-    "-ss",
-    "00:05:00",
-    "-i",
-    videoFile,
-    "-vframes",
-    "1",
-    "-f",
-    "image2",
+  const ffmpeg = spawn(await getFFmpeg(), [
+    "-ss", "00:05:00",
+    "-i", videoFile,
+    "-vframes", "1",
+    "-f", "image2",
     "-y",
-    "-loglevel",
-    "quiet",
-    "-preset",
-    "ultrafast",
-    "-vf",
-    "scale=480:270",
+    "-loglevel", "quiet",
+    "-preset", "ultrafast",
+    "-vf", "scale=480:270",
     thumbnailPath,
-  ];
-
-  const ffmpeg = spawn(ffmpegBin, args);
+  ]);
 
   await new Promise<void>((resolve, reject) => {
-    ffmpeg.on("close", (code) => {
-      if (code === 0 && existsSync(thumbnailPath)) {
-        resolve();
-      } else {
-        reject(new Error(`FFmpeg failed with code ${code}`));
-      }
-    });
-
-    ffmpeg.on("error", reject);
-
-    setTimeout(() => {
+    const timeout = setTimeout(() => {
       ffmpeg.kill();
       reject(new Error("FFmpeg timeout"));
     }, 10000);
+
+    ffmpeg.on("close", (code) => {
+      clearTimeout(timeout);
+      code === 0 && existsSync(thumbnailPath)
+        ? resolve()
+        : reject(new Error(`FFmpeg failed with code ${code}`));
+    });
+    ffmpeg.on("error", (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
   });
 }

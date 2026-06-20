@@ -1,4 +1,4 @@
-Плагин mpv-launcher для Raycast на Windows
+Плагин mpv-launcher для Vicinae на Linux
 
 Установить:
 
@@ -9,9 +9,8 @@
 winget install Node.js
 ```
 
-3. Установить плагин
+1. Установить плагин
 
 ```
-git clone https://github.com/zxc-rv/mpv-launcher && cd mpv-launcher && npm i && npm run dev
+git clone https://github.com/zxc-rv/mpv-launcher && cd mpv-launcher && npm install && npm run dev
 ```
-
