@@ -26,7 +26,7 @@
       "description": "Full path to your anime directory",
       "type": "textfield",
       "required": true,
-      "default": "V:/Videos/Аниме"
+      "default": "/mnt/vault/Videos/Anime/"
     },
     {
       "name": "animeArguments",
@@ -34,7 +34,7 @@
       "description": "Command line arguments for anime",
       "type": "textfield",
       "required": false,
-      "default": ""
+      "default": "--profile=Anime"
     },
     {
       "name": "seriesDirectory",
@@ -42,7 +42,7 @@
       "description": "The directory where your series are stored.",
       "type": "textfield",
       "required": true,
-      "default": "V:/Videos/Series"
+      "default": "/mnt/vault/Videos/Series"
     },
     {
       "name": "seriesArguments",
@@ -50,7 +50,7 @@
       "description": "Command line arguments for series",
       "type": "textfield",
       "required": false,
-      "default": ""
+      "default": "--profile=Film"
     },
     {
       "name": "filmsDirectory",
@@ -58,7 +58,7 @@
       "description": "Full path to your films directory",
       "type": "textfield",
       "required": true,
-      "default": "V:/Videos/Фильмы"
+      "default": "/mnt/vault/Videos/Films"
     },
     {
       "name": "filmsArguments",
@@ -66,17 +66,17 @@
       "description": "Command line arguments for films",
       "type": "textfield",
       "required": false,
-      "default": ""
+      "default": "--profile=Film"
     }
   ],
   "dependencies": {
     "@vicinae/api": "^0.21.7"
   },
   "devDependencies": {
-    "@types/node": "^25.9.3",
-    "@types/react": "^19.2.17",
-    "eslint": "^10.5.0",
-    "prettier": "^3.8.4",
+    "@types/node": "^25.9.7",
+    "@types/react": "^19.3.0",
+    "eslint": "^10.10.0",
+    "prettier": "^3.9.7",
     "typescript": "^6.0.3"
   },
   "scripts": {

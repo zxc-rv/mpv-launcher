@@ -16,8 +16,9 @@ import { useEffect, useState, useMemo, useCallback, ReactNode } from "react";
 import { readdir, rm, mkdir, writeFile } from "fs/promises";
 import { join } from "path";
 import { spawn } from "child_process";
-import { existsSync } from "fs";
+import { existsSync, chmodSync } from "fs";
 import { createHash } from "crypto";
+import { gunzipSync } from "zlib";
 
 interface Settings {
   animeDirectory: string;
@@ -44,10 +45,13 @@ interface ThumbnailsCacheEntry {
 const pluralRules = new Intl.PluralRules("ru");
 const LAST_PLAYED_KEY = "last_played_media_v4";
 const THUMBNAILS_CACHE_KEY = "thumbnails_cache_v1";
-const processingThumbnails = new Set<string>();
 const thumbnailCachePath = join(environment.supportPath, "thumbnails");
-const ffmpegPath = join(environment.supportPath, "bin", "ffmpeg.exe");
-let activeGenerations = 0;
+const ffmpegPath = join(
+  environment.supportPath,
+  "bin",
+  process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg",
+);
+const THUMBNAIL_WORKERS = 3;
 
 const typeDisplayNames: Record<TitleFolder["type"], string> = {
   anime: "Аниме",
@@ -102,18 +106,12 @@ async function getTitleInfo(path: string) {
 function GridItem({
   title,
   thumbnail,
-  onCheckThumbnail,
   actions,
 }: {
   title: TitleFolder;
   thumbnail: ThumbnailsCacheEntry | undefined;
-  onCheckThumbnail: (title: TitleFolder) => void;
   actions: ReactNode;
 }) {
-  useEffect(() => {
-    onCheckThumbnail(title);
-  }, [title.path]);
-
   const content = thumbnail?.thumbnailPath
     ? `file://${thumbnail.thumbnailPath}`
     : typeIcons[title.type];
@@ -230,44 +228,58 @@ export default function Command() {
     setLastPlayed(updated);
   }
 
-  const checkThumbnail = useCallback(
-    async (title: TitleFolder) => {
+  useEffect(() => {
+    if (!titles.length) return;
+    let cancelled = false;
+    const currentThumbnails = { ...thumbnails };
+    const queue = [...titles];
+
+    async function processTitle(title: TitleFolder) {
       const { firstFile, path } = title;
       if (!firstFile) {
-        if (thumbnails[path]) {
-          const updated = { ...thumbnails };
-          delete updated[path];
-          setThumbnails(updated);
-          saveThumbnailsCache(updated);
+        if (currentThumbnails[path]) {
+          delete currentThumbnails[path];
+          if (!cancelled) {
+            setThumbnails({ ...currentThumbnails });
+            saveThumbnailsCache(currentThumbnails);
+          }
         }
         return;
       }
-      const fileHash = createHash("md5").update(firstFile).digest("hex");
-      const cached = thumbnails[path];
-      if (cached?.fileHash === fileHash && existsSync(cached.thumbnailPath)) return;
-      if (processingThumbnails.has(path) || activeGenerations >= 3) return;
 
+      const fileHash = createHash("md5").update(firstFile).digest("hex");
+      const cached = currentThumbnails[path];
+      if (cached?.fileHash === fileHash && existsSync(cached.thumbnailPath)) return;
       if (cached?.thumbnailPath && existsSync(cached.thumbnailPath)) {
         await rm(cached.thumbnailPath).catch(console.error);
       }
-      processingThumbnails.add(path);
-      activeGenerations++;
 
       const thumbnailPath = join(thumbnailCachePath, `${fileHash}.jpg`);
       try {
         if (!existsSync(thumbnailPath)) await generateThumbnail(firstFile, thumbnailPath);
-        const updated = { ...thumbnails, [path]: { thumbnailPath, fileHash } };
-        setThumbnails(updated);
-        saveThumbnailsCache(updated);
+        currentThumbnails[path] = { thumbnailPath, fileHash };
+        if (!cancelled) {
+          setThumbnails({ ...currentThumbnails });
+          saveThumbnailsCache(currentThumbnails);
+        }
       } catch (error) {
         console.error(`Thumbnail generation failed for ${path}:`, error);
-      } finally {
-        processingThumbnails.delete(path);
-        activeGenerations--;
       }
-    },
-    [thumbnails],
-  );
+    }
+
+    async function worker() {
+      while (!cancelled && queue.length) {
+        const title = queue.shift();
+        if (title) await processTitle(title);
+      }
+    }
+
+    Promise.all(Array.from({ length: THUMBNAIL_WORKERS }, worker));
+
+    return () => {
+      cancelled = true;
+    };
+  }, [titles]);
 
   async function play(title: TitleFolder) {
     try {
@@ -332,11 +344,11 @@ export default function Command() {
             onAction={() => play(title)}
             icon={Icon.Play}
           />
-          <Action.Open
+          <Action
             title="Открыть директорию"
-            target={title.path}
             icon={Icon.Folder}
             shortcut={{ modifiers: ["ctrl"], key: "enter" }}
+            onAction={() => spawn("nautilus", [title.path], { detached: true, stdio: "ignore" }).unref()}
           />
         </ActionPanel.Section>
         <ActionPanel.Section>
@@ -374,7 +386,6 @@ export default function Command() {
                 key={item.path}
                 title={actual}
                 thumbnail={thumbnails[actual.path]}
-                onCheckThumbnail={checkThumbnail}
                 actions={titleActions(actual, true)}
               />
             );
@@ -391,7 +402,6 @@ export default function Command() {
                 key={title.path}
                 title={title}
                 thumbnail={thumbnails[title.path]}
-                onCheckThumbnail={checkThumbnail}
                 actions={titleActions(title)}
               />
             ))}
@@ -400,6 +410,15 @@ export default function Command() {
       })}
     </Grid>
   );
+}
+
+function getFFmpegAssetName(): string {
+  const platformMap: Record<string, string> = { win32: "win32", linux: "linux", darwin: "darwin" };
+  const archMap: Record<string, string> = { x64: "x64", ia32: "ia32", arm64: "arm64", arm: "arm" };
+  const platform = platformMap[process.platform];
+  const arch = archMap[process.arch];
+  if (!platform || !arch) throw new Error(`Неподдерживаемая платформа: ${process.platform}/${process.arch}`);
+  return `ffmpeg-${platform}-${arch}`;
 }
 
 async function getFFmpeg(): Promise<string> {
@@ -414,11 +433,14 @@ async function getFFmpeg(): Promise<string> {
     if (existsSync(ffmpegPath)) return ffmpegPath;
     await mkdir(join(environment.supportPath, "bin"), { recursive: true });
     await showToast({ style: Toast.Style.Animated, title: "Загрузка ffmpeg..." });
+    const assetName = getFFmpegAssetName();
     const response = await fetch(
-      "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-win32-x64",
+      `https://github.com/eugeneware/ffmpeg-static/releases/latest/download/${assetName}.gz`,
     );
     if (!response.ok) throw new Error("Не удалось скачать");
-    await writeFile(ffmpegPath, new Uint8Array(await response.arrayBuffer()));
+    const compressed = new Uint8Array(await response.arrayBuffer());
+    await writeFile(ffmpegPath, gunzipSync(compressed));
+    if (process.platform !== "win32") chmodSync(ffmpegPath, 0o755);
     await showToast({ style: Toast.Style.Success, title: "ffmpeg загружен" });
     return ffmpegPath;
   }
@@ -433,7 +455,6 @@ async function generateThumbnail(videoFile: string, thumbnailPath: string) {
     "-y",
     "-loglevel", "quiet",
     "-preset", "ultrafast",
-    "-vf", "scale=480:270",
     thumbnailPath,
   ]);
 
@@ -455,3 +476,4 @@ async function generateThumbnail(videoFile: string, thumbnailPath: string) {
     });
   });
 }
+
